@@ -830,11 +830,21 @@ fn map_gallery_list_items(parsed: &Value) -> Vec<Value> {
 
             let subtitle = if !jp_title.is_empty() { jp_title.to_string() } else { String::new() };
 
-            let mut tag_ids = Vec::new();
-            if let Some(tags) = item.get("tag_ids").and_then(Value::as_array) {
-                for tag in tags {
-                    if let Some(t) = tag.as_u64() {
-                        tag_ids.push(t.to_string());
+            // v2 列表接口只返回数字 tag_ids，前端无法展示也不应把数字 ID 当成标签；
+            // 仅当响应中带有可读标签名时才输出 tags，否则保持空数组，详情刮削会补齐标签名。
+            let mut tags = Vec::new();
+            if let Some(items) = item.get("tags").and_then(Value::as_array) {
+                for tag in items {
+                    if let Some(name) = tag.get("name").and_then(Value::as_str) {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() {
+                            tags.push(trimmed.to_string());
+                        }
+                    } else if let Some(name) = tag.as_str() {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() && !trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+                            tags.push(trimmed.to_string());
+                        }
                     }
                 }
             }
@@ -847,7 +857,7 @@ fn map_gallery_list_items(parsed: &Value) -> Vec<Value> {
                 "subtitle": subtitle,
                 "cover": cover,
                 "cover_asset_id": get_cached_cover_asset_id(&id),
-                "tags": tag_ids,
+                "tags": tags,
                 "page_count": num_pages,
                 "downloadable": true,
                 "readable": true,
