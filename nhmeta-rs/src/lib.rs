@@ -375,22 +375,12 @@ fn resolve_cover_action(input: &PluginInput) -> Value {
         Err(e) => return json!({"success": false, "error": format!("JSON parse: {e}")}),
     };
 
-    // NH cover: https://t.nhentai.net/galleries/{media_id}/thumb.{ext}
-    let cover_url = gallery.get("cover")
-        .and_then(|c| {
-            let media_id = c.get("media_id").and_then(Value::as_str).unwrap_or("");
-            let ext = gallery.get("images").and_then(|img| {
-                img.get("cover").and_then(|cv| cv.get("t").and_then(Value::as_str))
-                    .or_else(|| img.get("pages").and_then(|p| p.get(0)).and_then(|pg| pg.get("t").and_then(Value::as_str)))
-            }).unwrap_or("jpg");
-            if media_id.is_empty() { None } else { Some(format!("https://t.nhentai.net/galleries/{media_id}/thumb.{ext}")) }
-        })
-        .unwrap_or_default();
+    let cover_url = resolve_gallery_cover_url(&gallery);
     if cover_url.is_empty() {
         return json!({"success": false, "error": "no cover URL found"});
     }
 
-    let ext = if cover_url.contains(".png") { "png" } else if cover_url.contains(".gif") { "gif" } else { "jpg" };
+    let ext = if cover_url.contains(".webp") { "webp" } else if cover_url.contains(".png") { "png" } else if cover_url.contains(".gif") { "gif" } else { "jpg" };
     let guest_path = format!("/plugin/nh_cover_{gallery_id}.{ext}");
 
     let img_resp = match http_get_bytes(&cover_url, &headers) {
@@ -408,6 +398,58 @@ fn resolve_cover_action(input: &PluginInput) -> Value {
         Ok(_) => json!({"success": true}),
         Err(e) => json!({"success": false, "error": format!("install_into failed: {e}")}),
     }
+}
+
+fn resolve_gallery_cover_url(gallery: &Value) -> String {
+    for key in ["thumbnail", "cover"] {
+        match gallery.get(key) {
+            Some(Value::String(raw)) => {
+                let path = raw.trim();
+                if !path.is_empty() {
+                    return if path.starts_with("http") {
+                        path.to_string()
+                    } else {
+                        format!("https://t.nhentai.net/{}", path.trim_start_matches('/'))
+                    };
+                }
+            }
+            Some(value) => {
+                if let Some(path) = value
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                {
+                    return if path.starts_with("http") {
+                        path.to_string()
+                    } else {
+                        format!("https://t.nhentai.net/{}", path.trim_start_matches('/'))
+                    };
+                }
+            }
+            None => (),
+        }
+    }
+
+    // Legacy v1 structure: cover.media_id + images.cover.t / images.pages[0].t
+    let media_id = gallery
+        .get("cover")
+        .and_then(|cover| cover.get("media_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if media_id.is_empty() {
+        return String::new();
+    }
+    let ext = gallery
+        .get("images")
+        .and_then(|img| {
+            img.get("cover")
+                .and_then(|cv| cv.get("t").and_then(Value::as_str))
+                .or_else(|| img.get("pages").and_then(|p| p.get(0)).and_then(|pg| pg.get("t").and_then(Value::as_str)))
+        })
+        .unwrap_or("jpg");
+    format!("https://t.nhentai.net/galleries/{media_id}/thumb.{ext}")
 }
 
 fn normalize_target_type(raw: &str, params: &Value) -> String {
@@ -454,16 +496,20 @@ fn resolve_source_metadata(input: &PluginInput) -> Value {
     let title = pick_title_from_gallery_json(&gallery, &gallery_id);
     let num_pages = gallery.get("num_pages").and_then(Value::as_i64).unwrap_or(0);
 
-    // 从 JSON 中提取 tags 作为 description 描述
-    let mut description = String::new();
-    if let Some(tags_arr) = gallery.get("tags").and_then(Value::as_array) {
-        let tag_names: Vec<String> = tags_arr.iter()
-            .filter_map(|t| t.get("name").and_then(Value::as_str).map(|s| s.to_string()))
-            .collect();
-        if !tag_names.is_empty() {
-            description = tag_names.join(", ");
-        }
-    }
+    // 从 JSON 中提取标签名称：既写入 description，也回传 tags 数组供详情/收藏复用
+    let tag_names: Vec<String> = gallery
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|tags_arr| {
+            tags_arr
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let description = tag_names.join(", ");
 
     // 构建 page children
     let children: Vec<Value> = (1..=num_pages).map(|page_num| {
@@ -481,19 +527,12 @@ fn resolve_source_metadata(input: &PluginInput) -> Value {
     let mut data = json!({
         "title": title,
         "description": description,
+        "tags": tag_names,
+        "page_count": num_pages,
         "children": children,
     });
 
-    // 解析封面 URL（复用 resolve_cover 的逻辑）
-    let cover = gallery.get("cover")
-        .and_then(|c| {
-            let media_id = c.get("media_id").and_then(Value::as_str).unwrap_or("");
-            let ext = gallery.get("images").and_then(|img| {
-                img.get("cover").and_then(|cv| cv.get("t").and_then(Value::as_str))
-                    .or_else(|| img.get("pages").and_then(|p| p.get(0)).and_then(|pg| pg.get("t").and_then(Value::as_str)))
-            }).unwrap_or("jpg");
-            if media_id.is_empty() { None } else { Some(format!("https://t.nhentai.net/galleries/{media_id}/thumb.{ext}")) }
-        }).unwrap_or_default();
+    let cover = resolve_gallery_cover_url(&gallery);
     if !cover.is_empty() {
         data["cover"] = json!(cover);
     }
