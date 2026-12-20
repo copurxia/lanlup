@@ -5,8 +5,8 @@ use serde_json::{json, Map, Value};
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
-use std::sync::Arc;
 use std::slice;
+use std::sync::Arc;
 use webpki_roots::TLS_SERVER_ROOTS;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,8 +20,10 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 const EXHENTAI_URL: &str = "https://exhentai.org";
 const INVALID_LOGIN_MARKER: &str = "You need to be logged in to view this page.";
 const MAX_REDIRECTS: usize = 5;
-const DEFAULT_TIMEOUT_MS: i32 = 30_000;
+const DEFAULT_TIMEOUT_MS: i32 = 20_000;
 const AUTH_DATA_KEY: &str = "__lanlu.phase.ehlogin.data";
+const VALIDATION_CACHE_KEY: &str = "validated_auth_v1";
+const VALIDATION_CACHE_TTL_SECONDS: u64 = 6 * 3600;
 
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "wasmedge_host")]
@@ -163,6 +165,32 @@ impl HostBridge {
             .unwrap_or(false))
     }
 
+    fn plugin_kv_get(key: &str) -> Result<Option<Value>, String> {
+        let response = Self::call("plugin_kv.get", json!({ "key": key }))?;
+        let found = response
+            .get("found")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !found {
+            return Ok(None);
+        }
+        Ok(response.get("value").cloned())
+    }
+
+    fn plugin_kv_set(key: &str, value: Value, ttl_seconds: u64) -> Result<bool, String> {
+        let response = Self::call(
+            "plugin_kv.set",
+            json!({
+                "key": key,
+                "value": value,
+                "ttl_seconds": ttl_seconds,
+            }),
+        )?;
+        Ok(response
+            .get("stored")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
 }
 
 #[no_mangle]
@@ -244,8 +272,8 @@ fn plugin_info_json() -> Value {
         "type": "login",
         "namespace": "ehlogin",
         "author": "Difegue",
-        "version": "2.3",
-        "description": "Handles login to E-H. If you have an account that can access fjorded content or exhentai, adding the credentials here will make more archives available for parsing.",
+        "version": "2.4",
+        "description": "Handles login to E-H (with 6h validation cache). If you have an account that can access fjorded content or exhentai, adding the credentials here will make more archives available for parsing.",
         "icon": "https://e-hentai.org/favicon.ico",
         "permissions": [
             "net=exhentai.org",
@@ -254,6 +282,7 @@ fn plugin_info_json() -> Value {
             "tcp.connect",
             "log.write",
             "progress.report",
+            "task_kv.read",
             "task_kv.write"
         ],
         "parameters": [
@@ -282,9 +311,12 @@ fn build_result_payload(input: PluginInput) -> Value {
 }
 
 fn execute_plugin(input: PluginInput) -> Result<Value, String> {
-    if !input.plugin_type.trim().is_empty() && !input.plugin_type.trim().eq_ignore_ascii_case("login")
+    if !input.plugin_type.trim().is_empty()
+        && !input.plugin_type.trim().eq_ignore_ascii_case("login")
     {
-        return Err("ehlogin-rs only supports Login plugins".to_string());
+        return Err(
+            "ehlogin-rs 仅支持登录插件类型 / ehlogin-rs only supports Login plugins".to_string(),
+        );
     }
 
     HostBridge::progress(10, "读取登录参数...");
@@ -293,14 +325,70 @@ fn execute_plugin(input: PluginInput) -> Result<Value, String> {
     let star = read_string_param(&input.params, "star");
     let igneous = read_string_param(&input.params, "igneous");
 
-    HostBridge::progress(30, "验证登录凭据...");
     let result = do_login(&ipb_member_id, &ipb_pass_hash, &star, &igneous)?;
     HostBridge::progress(100, "登录完成");
     match HostBridge::task_kv_set(AUTH_DATA_KEY, result.clone()) {
         Ok(true) => Ok(result),
-        Ok(false) => Err("Failed to persist E-Hentai auth data to task KV.".to_string()),
-        Err(e) => Err(format!("Failed to persist E-Hentai auth data: {e}")),
+        Ok(false) => Err("写入 E-Hentai 登录凭据至 task KV 失败 / Failed to persist E-Hentai auth data to task KV.".to_string()),
+        Err(e) => Err(format!("写入 E-Hentai 登录凭据失败 / Failed to persist E-Hentai auth data: {e}")),
     }
+}
+
+fn fnv1a_64_seeded(seed: u64, bytes: &[u8]) -> u64 {
+    let mut h = seed;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+fn credentials_fingerprint(
+    ipb_member_id: &str,
+    ipb_pass_hash: &str,
+    star: &str,
+    igneous: &str,
+) -> String {
+    let payload = format!(
+        "{}:{}|{}:{}|{}:{}|{}:{}",
+        ipb_member_id.trim().len(),
+        ipb_member_id.trim(),
+        ipb_pass_hash.trim().len(),
+        ipb_pass_hash.trim(),
+        star.trim().len(),
+        star.trim(),
+        igneous.trim().len(),
+        igneous.trim(),
+    );
+    let h1 = fnv1a_64_seeded(0xcbf2_9ce4_8422_2325, payload.as_bytes());
+    let h2 = fnv1a_64_seeded(0x8422_2325_cbf2_9ce4, payload.as_bytes());
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn current_unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_validation_cache_valid(cached: &Value, expected_fingerprint: &str, now_secs: u64) -> bool {
+    let fp_ok = cached
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .map(|fp| fp == expected_fingerprint)
+        .unwrap_or(false);
+    if !fp_ok {
+        return false;
+    }
+    let validated_at = cached
+        .get("validated_at")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if validated_at == 0 || now_secs == 0 {
+        return false;
+    }
+    now_secs >= validated_at && (now_secs - validated_at) < VALIDATION_CACHE_TTL_SECONDS
 }
 
 fn do_login(
@@ -319,13 +407,52 @@ fn do_login(
         }));
     }
 
+    let fingerprint = credentials_fingerprint(ipb_member_id, ipb_pass_hash, star, igneous);
+    let now_secs = current_unix_seconds();
+    if let Ok(Some(cached)) = HostBridge::plugin_kv_get(VALIDATION_CACHE_KEY) {
+        if is_validation_cache_valid(&cached, &fingerprint, now_secs) {
+            HostBridge::progress(90, "已命中登录凭据缓存...");
+            return Ok(success_data(
+                ipb_member_id,
+                ipb_pass_hash,
+                star,
+                igneous,
+                None,
+            ));
+        }
+    }
+
+    HostBridge::progress(30, "验证登录凭据...");
     let cookies = build_cookies(ipb_member_id, ipb_pass_hash, star, igneous);
     match validate_cookies(&cookies) {
-        Ok(()) => Ok(success_data(ipb_member_id, ipb_pass_hash, star, igneous, None)),
+        Ok(()) => {
+            let cache_entry = json!({
+                "fingerprint": fingerprint,
+                "validated_at": current_unix_seconds(),
+            });
+            let _ = HostBridge::plugin_kv_set(
+                VALIDATION_CACHE_KEY,
+                cache_entry,
+                VALIDATION_CACHE_TTL_SECONDS,
+            );
+            Ok(success_data(
+                ipb_member_id,
+                ipb_pass_hash,
+                star,
+                igneous,
+                None,
+            ))
+        }
         Err(ValidationFailure::Invalid(error)) => Err(error),
         Err(ValidationFailure::Warning(warning)) => {
             HostBridge::log(2, &warning);
-            Ok(success_data(ipb_member_id, ipb_pass_hash, star, igneous, Some(warning)))
+            Ok(success_data(
+                ipb_member_id,
+                ipb_pass_hash,
+                star,
+                igneous,
+                Some(warning),
+            ))
         }
     }
 }
@@ -338,10 +465,19 @@ fn success_data(
     warning: Option<String>,
 ) -> Value {
     let mut data = Map::new();
-    data.insert("ipb_member_id".to_string(), Value::String(ipb_member_id.trim().to_string()));
-    data.insert("ipb_pass_hash".to_string(), Value::String(ipb_pass_hash.trim().to_string()));
+    data.insert(
+        "ipb_member_id".to_string(),
+        Value::String(ipb_member_id.trim().to_string()),
+    );
+    data.insert(
+        "ipb_pass_hash".to_string(),
+        Value::String(ipb_pass_hash.trim().to_string()),
+    );
     data.insert("star".to_string(), Value::String(star.trim().to_string()));
-    data.insert("igneous".to_string(), Value::String(igneous.trim().to_string()));
+    data.insert(
+        "igneous".to_string(),
+        Value::String(igneous.trim().to_string()),
+    );
     data.insert(
         "message".to_string(),
         Value::String("Successfully configured E-Hentai authentication cookies.".to_string()),
@@ -437,14 +573,15 @@ fn validate_cookies(cookies: &[LoginCookie]) -> Result<(), ValidationFailure> {
 
     if !(200..300).contains(&response.status) {
         return Err(ValidationFailure::Invalid(format!(
-            "HTTP {}: Failed to access ExHentai",
-            response.status
+            "访问 ExHentai 失败 (HTTP {}) / HTTP {}: Failed to access ExHentai",
+            response.status, response.status
         )));
     }
 
     if response.body_text.contains(INVALID_LOGIN_MARKER) {
         return Err(ValidationFailure::Invalid(
-            "Invalid E*Hentai login credentials.".to_string(),
+            "E-Hentai/ExHentai 登录凭据无效，请检查 Cookie / Invalid E*Hentai login credentials."
+                .to_string(),
         ));
     }
 
@@ -725,9 +862,10 @@ fn connect_tls_stream(host: &str, port: u16) -> Result<HttpStream, String> {
     };
     let mut roots = RootCertStore::empty();
     roots.extend(TLS_SERVER_ROOTS.iter().cloned());
-    let config = ClientConfig::builder()
+    let mut config = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled();
     let server_name =
         ServerName::try_from(host.to_string()).map_err(|_| format!("invalid dns name: {host}"))?;
     let conn = ClientConnection::new(Arc::new(config), server_name).map_err(|e| e.to_string())?;
@@ -850,21 +988,28 @@ fn establish_proxy_connect_tunnel(
         }
         let n = stream.read(&mut chunk).map_err(|e| e.to_string())?;
         if n == 0 {
-            return Err("proxy closed before CONNECT response".to_string());
+            return Err(
+                "代理在返回 CONNECT 响应前关闭了连接 / Proxy closed before CONNECT response"
+                    .to_string(),
+            );
         }
         buf.extend_from_slice(&chunk[..n]);
         if buf.len() > 64 * 1024 {
-            return Err("proxy CONNECT response too large".to_string());
+            return Err("代理 CONNECT 响应头过大 / Proxy CONNECT response too large".to_string());
         }
     };
     let (status, _) = parse_response_headers(&buf[..header_end])?;
     if !(200..300).contains(&status) {
-        return Err(format!("proxy CONNECT failed: HTTP {status}"));
+        return Err(format!(
+            "代理 CONNECT 隧道建立失败 (HTTP {status}) / Proxy CONNECT failed: HTTP {status}"
+        ));
     }
     Ok(())
 }
 
-fn read_http_response(stream: &mut HttpStream) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+fn read_http_response(
+    stream: &mut HttpStream,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
     let mut buf = Vec::with_capacity(16 * 1024);
     let mut chunk = [0u8; 16 * 1024];
     let header_end = loop {
@@ -873,7 +1018,9 @@ fn read_http_response(stream: &mut HttpStream) -> Result<(u16, Vec<(String, Stri
         }
         let n = read_stream_chunk(stream, &mut chunk, false)?;
         if n == 0 {
-            return Err("connection closed before response headers".to_string());
+            return Err(
+                "收到响应头前连接已关闭 / Connection closed before response headers".to_string(),
+            );
         }
         buf.extend_from_slice(&chunk[..n]);
     };
@@ -969,7 +1116,11 @@ fn read_response_body(
     Ok(out)
 }
 
-fn read_stream_chunk(stream: &mut HttpStream, buf: &mut [u8], allow_tls_eof: bool) -> Result<usize, String> {
+fn read_stream_chunk(
+    stream: &mut HttpStream,
+    buf: &mut [u8],
+    allow_tls_eof: bool,
+) -> Result<usize, String> {
     match stream.read(buf) {
         Ok(n) => Ok(n),
         Err(e) => {
@@ -1080,11 +1231,49 @@ mod tests {
     fn do_login_without_required_cookies_returns_blank_configuration() {
         let payload = do_login("", "", "", "").unwrap();
         let data = payload.as_object().unwrap();
-        assert_eq!(data.get("message").and_then(Value::as_str), Some("No cookies provided, returning blank UserAgent."));
         assert_eq!(
-            data.get("cookies").and_then(Value::as_array).map(Vec::len),
-            Some(0)
+            data.get("message").and_then(Value::as_str),
+            Some(
+                "No credentials provided. E-Hentai plugins will run without authenticated cookies."
+            )
         );
+        assert_eq!(data.get("ipb_member_id").and_then(Value::as_str), Some(""));
+    }
+
+    #[test]
+    fn validation_cache_enforces_6h_ttl_and_credential_fingerprint() {
+        let fp1 = credentials_fingerprint("12345", "hash_a", "", "ig_a");
+        let fp2 = credentials_fingerprint("12345", "hash_b", "", "ig_a");
+        assert_ne!(fp1, fp2);
+
+        let cached = json!({
+            "fingerprint": fp1,
+            "validated_at": 1_700_000_000u64,
+        });
+        // Within 6h (5h59m59s) -> valid
+        assert!(is_validation_cache_valid(
+            &cached,
+            &fp1,
+            1_700_000_000 + 6 * 3600 - 1
+        ));
+        // Exactly 6h -> expired
+        assert!(!is_validation_cache_valid(
+            &cached,
+            &fp1,
+            1_700_000_000 + 6 * 3600
+        ));
+        // Credentials changed -> immediately invalid
+        assert!(!is_validation_cache_valid(
+            &cached,
+            &fp2,
+            1_700_000_000 + 60
+        ));
+
+        // plugin_info must include task_kv.read for plugin_kv.get
+        let info = plugin_info_json();
+        let perms = info.get("permissions").and_then(Value::as_array).unwrap();
+        assert!(perms.iter().any(|p| p.as_str() == Some("task_kv.read")));
+        assert!(perms.iter().any(|p| p.as_str() == Some("task_kv.write")));
     }
 
     #[test]
