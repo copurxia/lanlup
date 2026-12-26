@@ -1,14 +1,17 @@
 mod build;
+mod contract;
 mod doctor;
 mod env;
 mod layout;
 mod manifest;
+mod report;
+mod testcmd;
 mod ui;
 mod wasm;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -57,12 +60,69 @@ enum Command {
         /// Check every plugin
         #[arg(long, conflicts_with = "plugin")]
         all: bool,
+        /// Check only plugins affected since --base (defaults to every plugin)
+        #[arg(long, conflicts_with_all = ["plugin", "all"])]
+        changed: bool,
+        /// Git revision used by --changed
+        #[arg(long, default_value = "origin/master")]
+        base: String,
         /// Directory containing <plugin>/<plugin>.wasm
         #[arg(long, default_value = "dist")]
         dist: PathBuf,
         /// Override max wasm size in bytes for all selected plugins
         #[arg(long, value_name = "BYTES")]
         max_size: Option<u64>,
+    },
+    /// Run host-target unit tests for selected plugin crates
+    Test {
+        /// Plugin name from plugins.toml (repeatable)
+        #[arg(long, value_name = "NAME")]
+        plugin: Vec<String>,
+        /// Test every plugin
+        #[arg(long, conflicts_with_all = ["plugin", "changed"])]
+        all: bool,
+        /// Test only plugins affected since --base
+        #[arg(long, conflicts_with_all = ["plugin", "all"])]
+        changed: bool,
+        /// Git revision used by --changed
+        #[arg(long, default_value = "origin/master")]
+        base: String,
+    },
+    /// Run runtime contract checks against built wasm artifacts
+    Contract {
+        /// Plugin name from plugins.toml (repeatable)
+        #[arg(long, value_name = "NAME")]
+        plugin: Vec<String>,
+        /// Check every plugin
+        #[arg(long, conflicts_with_all = ["plugin", "changed"])]
+        all: bool,
+        /// Check only plugins affected since --base
+        #[arg(long, conflicts_with_all = ["plugin", "all"])]
+        changed: bool,
+        /// Git revision used by --changed
+        #[arg(long, default_value = "origin/master")]
+        base: String,
+        /// Directory containing <plugin>/<plugin>.wasm
+        #[arg(long, default_value = "dist")]
+        dist: PathBuf,
+    },
+    /// Print per-plugin quality evidence table (tests, fixtures, artifact, tier)
+    Report {
+        /// Plugin name from plugins.toml (repeatable)
+        #[arg(long, value_name = "NAME")]
+        plugin: Vec<String>,
+        /// Report every plugin
+        #[arg(long, conflicts_with_all = ["plugin", "changed"])]
+        all: bool,
+        /// Report only plugins affected since --base
+        #[arg(long, conflicts_with_all = ["plugin", "all"])]
+        changed: bool,
+        /// Git revision used by --changed
+        #[arg(long, default_value = "origin/master")]
+        base: String,
+        /// Directory containing <plugin>/<plugin>.wasm
+        #[arg(long, default_value = "dist")]
+        dist: PathBuf,
     },
 }
 
@@ -74,6 +134,21 @@ fn main() -> ExitCode {
             eprintln!("error: {err:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn select_default_all<'a>(
+    manifest: &'a manifest::Manifest,
+    root: &Path,
+    plugin: &[String],
+    all: bool,
+    changed: bool,
+    base: &str,
+) -> Result<Vec<&'a manifest::Plugin>> {
+    if plugin.is_empty() && !all && !changed {
+        Ok(manifest.plugins.iter().collect())
+    } else {
+        manifest::select(manifest, root, plugin, all, changed, base)
     }
 }
 
@@ -138,23 +213,73 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::CheckWasm {
             plugin,
             all,
+            changed,
+            base,
             dist,
             max_size,
         } => {
             let manifest = manifest::load(&root)?;
-            // check-wasm defaults to every plugin when neither --plugin nor --all is given,
-            // so a bare `xtask check-wasm` validates the whole dist tree.
-            let selected = if plugin.is_empty() && !all {
-                manifest.plugins.iter().collect()
-            } else {
-                manifest::select(&manifest, &root, &plugin, all, false, "origin/master")?
-            };
-            let ok = wasm::run(&root, &selected, &dist, max_size)?;
+            // check-wasm defaults to every plugin when neither --plugin nor --all nor --changed
+            // is given, so a bare check-wasm validates the whole dist tree.
+            let selected =
+                select_default_all(&manifest, &root, &plugin, all, changed, &base)?;
+            let ok = wasm::run(
+                &root,
+                &selected,
+                &dist,
+                max_size,
+                manifest.default_max_size_bytes,
+            )?;
             Ok(if ok {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(2)
             })
+        }
+        Command::Test {
+            plugin,
+            all,
+            changed,
+            base,
+        } => {
+            let manifest = manifest::load(&root)?;
+            let selected = manifest::select(&manifest, &root, &plugin, all, changed, &base)?;
+            let ok = testcmd::run(&root, &selected)?;
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
+        }
+        Command::Contract {
+            plugin,
+            all,
+            changed,
+            base,
+            dist,
+        } => {
+            let manifest = manifest::load(&root)?;
+            let selected =
+                select_default_all(&manifest, &root, &plugin, all, changed, &base)?;
+            let ok = contract::run(&root, &selected, &dist)?;
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
+        }
+        Command::Report {
+            plugin,
+            all,
+            changed,
+            base,
+            dist,
+        } => {
+            let manifest = manifest::load(&root)?;
+            let selected =
+                select_default_all(&manifest, &root, &plugin, all, changed, &base)?;
+            report::run(&root, &manifest, &selected, &dist)?;
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

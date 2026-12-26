@@ -1,0 +1,10 @@
+{
+  "id": 123,
+  "thumbnail": "/galleries/123/cover.webp",
+  "num_pages": 2,
+  "tags": [
+    { "id": 1, "name": " english " },
+    { "id": 2, "name": "" },
+    { "id": 3, "name": "sole female" }
+  ]
+}

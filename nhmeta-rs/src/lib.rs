@@ -452,6 +452,21 @@ fn resolve_gallery_cover_url(gallery: &Value) -> String {
     format!("https://t.nhentai.net/galleries/{media_id}/thumb.{ext}")
 }
 
+fn extract_gallery_tag_names(gallery: &Value) -> Vec<String> {
+    gallery
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|tags_arr| {
+            tags_arr
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn normalize_target_type(raw: &str, params: &Value) -> String {
     let from_input = raw.trim().to_ascii_lowercase();
     if !from_input.is_empty() { return from_input; }
@@ -497,18 +512,7 @@ fn resolve_source_metadata(input: &PluginInput) -> Value {
     let num_pages = gallery.get("num_pages").and_then(Value::as_i64).unwrap_or(0);
 
     // 从 JSON 中提取标签名称：既写入 description，也回传 tags 数组供详情/收藏复用
-    let tag_names: Vec<String> = gallery
-        .get("tags")
-        .and_then(Value::as_array)
-        .map(|tags_arr| {
-            tags_arr
-                .iter()
-                .filter_map(|t| t.get("name").and_then(Value::as_str))
-                .map(|name| name.trim().to_string())
-                .filter(|name| !name.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let tag_names = extract_gallery_tag_names(&gallery);
     let description = tag_names.join(", ");
 
     // 构建 page children
@@ -1970,4 +1974,56 @@ fn resolve_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
     addrs
         .next()
         .ok_or_else(|| format!("unable to resolve host: {host}:{port}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_url_supports_v2_thumbnail_from_fixture() {
+        let gallery: Value =
+            serde_json::from_str(include_str!("../fixtures/gallery_v2.json")).unwrap();
+        assert_eq!(
+            resolve_gallery_cover_url(&gallery),
+            "https://t.nhentai.net/galleries/123/cover.webp"
+        );
+    }
+
+    #[test]
+    fn cover_url_supports_absolute_url_and_cover_path() {
+        let absolute = json!({"thumbnail": "https://i.nhentai.net/galleries/1/thumb.webp"});
+        assert_eq!(
+            resolve_gallery_cover_url(&absolute),
+            "https://i.nhentai.net/galleries/1/thumb.webp"
+        );
+        let cover_path = json!({"cover": {"path": "/galleries/2/cover.jpg"}});
+        assert_eq!(
+            resolve_gallery_cover_url(&cover_path),
+            "https://t.nhentai.net/galleries/2/cover.jpg"
+        );
+    }
+
+    #[test]
+    fn cover_url_falls_back_to_legacy_media_id() {
+        let legacy = json!({
+            "cover": {"media_id": "555"},
+            "images": {"cover": {"t": "png"}}
+        });
+        assert_eq!(
+            resolve_gallery_cover_url(&legacy),
+            "https://t.nhentai.net/galleries/555/thumb.png"
+        );
+        assert_eq!(resolve_gallery_cover_url(&json!({})), "");
+    }
+
+    #[test]
+    fn tag_names_are_trimmed_and_empty_skipped() {
+        let gallery: Value =
+            serde_json::from_str(include_str!("../fixtures/gallery_v2.json")).unwrap();
+        assert_eq!(
+            extract_gallery_tag_names(&gallery),
+            vec!["english".to_string(), "sole female".to_string()]
+        );
+    }
 }

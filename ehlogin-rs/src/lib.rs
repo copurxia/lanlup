@@ -1080,11 +1080,13 @@ mod tests {
     fn do_login_without_required_cookies_returns_blank_configuration() {
         let payload = do_login("", "", "", "").unwrap();
         let data = payload.as_object().unwrap();
-        assert_eq!(data.get("message").and_then(Value::as_str), Some("No cookies provided, returning blank UserAgent."));
         assert_eq!(
-            data.get("cookies").and_then(Value::as_array).map(Vec::len),
-            Some(0)
+            data.get("message").and_then(Value::as_str),
+            Some("No credentials provided. E-Hentai plugins will run without authenticated cookies.")
         );
+        for key in ["ipb_member_id", "ipb_pass_hash", "star", "igneous"] {
+            assert_eq!(data.get(key).and_then(Value::as_str), Some(""), "{key}");
+        }
     }
 
     #[test]

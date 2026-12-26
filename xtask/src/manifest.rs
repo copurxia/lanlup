@@ -8,6 +8,9 @@ use std::process::Command;
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub schema: u32,
+    /// Optional repository-wide wasm size cap (plugins may override per entry).
+    #[serde(default)]
+    pub default_max_size_bytes: Option<u64>,
     #[serde(default, rename = "plugin")]
     pub plugins: Vec<Plugin>,
 }
@@ -217,17 +220,88 @@ pub fn affected(root: &Path, manifest: &Manifest, base: &str) -> Result<BTreeSet
         .map(str::trim)
         .filter(|line| !line.is_empty())
     {
-        if SHARED_PREFIXES
-            .iter()
-            .any(|prefix| line == *prefix || line.starts_with(prefix))
-        {
+        if is_shared_path(line) {
             return Ok(manifest.plugins.iter().map(|p| p.name.clone()).collect());
         }
-        for plugin in &manifest.plugins {
-            if line == plugin.dir || line.starts_with(&format!("{}/", plugin.dir)) {
-                selected.insert(plugin.name.clone());
-            }
+        for name in plugins_for_path(manifest, line) {
+            selected.insert(name.to_string());
         }
     }
     Ok(selected)
+}
+
+/// True when a changed path invalidates every plugin (shared tooling / config).
+pub(crate) fn is_shared_path(path: &str) -> bool {
+    SHARED_PREFIXES
+        .iter()
+        .any(|prefix| path == *prefix || path.starts_with(prefix))
+}
+
+/// Plugin names whose crate directory owns the changed path.
+pub(crate) fn plugins_for_path<'a>(manifest: &'a Manifest, path: &str) -> Vec<&'a str> {
+    manifest
+        .plugins
+        .iter()
+        .filter(|plugin| {
+            path == plugin.dir || path.starts_with(&format!("{}/", plugin.dir))
+        })
+        .map(|plugin| plugin.name.as_str())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest() -> Manifest {
+        toml::from_str(
+            r#"
+schema = 1
+default_max_size_bytes = 4194304
+
+[[plugin]]
+name = "nfo-rs"
+dir = "nfo-rs"
+package = "nfo-rs"
+kind = "metadata"
+"#,
+        )
+        .expect("parse in-memory manifest")
+    }
+
+    #[test]
+    fn parses_default_size_cap_and_plugin() {
+        let m = manifest();
+        assert_eq!(m.schema, 1);
+        assert_eq!(m.default_max_size_bytes, Some(4_194_304));
+        assert_eq!(m.plugins.len(), 1);
+        assert_eq!(m.plugins[0].kind.as_deref(), Some("metadata"));
+        assert_eq!(m.plugins[0].max_size_bytes, None);
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let err = toml::from_str::<Manifest>("schema = 1\nnope = true\n").unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn classifies_shared_paths() {
+        assert!(is_shared_path("plugins.toml"));
+        assert!(is_shared_path("xtask/src/main.rs"));
+        assert!(is_shared_path(".github/workflows/tooling.yml"));
+        assert!(is_shared_path("contracts/README.md"));
+        assert!(is_shared_path("scripts/plugin-contract.js"));
+        assert!(!is_shared_path("nfo-rs/src/lib.rs"));
+        assert!(!is_shared_path("helloworld-rs2/src/lib.rs"));
+    }
+
+    #[test]
+    fn maps_changed_paths_to_owning_plugins() {
+        let m = manifest();
+        assert_eq!(plugins_for_path(&m, "nfo-rs/src/lib.rs"), vec!["nfo-rs"]);
+        assert_eq!(plugins_for_path(&m, "nfo-rs"), vec!["nfo-rs"]);
+        assert!(plugins_for_path(&m, "nfo-rs-old/src/lib.rs").is_empty());
+        assert!(plugins_for_path(&m, "README.md").is_empty());
+    }
 }
