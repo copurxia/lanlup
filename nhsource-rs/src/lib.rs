@@ -225,12 +225,18 @@ unsafe fn read_guest_bytes(ptr: i32, len: i32) -> &'static [u8] {
 
 #[no_mangle]
 pub extern "C" fn lanlu_plugin_alloc(size: i32) -> i32 {
+    if size <= 0 {
+        return 0;
+    }
     let layout = Layout::from_size_align(size as usize, 8).unwrap();
     unsafe { alloc(layout) as i32 }
 }
 
 #[no_mangle]
 pub extern "C" fn lanlu_plugin_free(ptr: i32, size: i32) {
+    if ptr == 0 || size <= 0 {
+        return;
+    }
     let layout = Layout::from_size_align(size as usize, 8).unwrap();
     unsafe { dealloc(ptr as *mut u8, layout) }
 }
@@ -830,11 +836,21 @@ fn map_gallery_list_items(parsed: &Value) -> Vec<Value> {
 
             let subtitle = if !jp_title.is_empty() { jp_title.to_string() } else { String::new() };
 
-            let mut tag_ids = Vec::new();
-            if let Some(tags) = item.get("tag_ids").and_then(Value::as_array) {
-                for tag in tags {
-                    if let Some(t) = tag.as_u64() {
-                        tag_ids.push(t.to_string());
+            // v2 列表接口只返回数字 tag_ids，前端无法展示也不应把数字 ID 当成标签；
+            // 仅当响应中带有可读标签名时才输出 tags，否则保持空数组，详情刮削会补齐标签名。
+            let mut tags = Vec::new();
+            if let Some(items) = item.get("tags").and_then(Value::as_array) {
+                for tag in items {
+                    if let Some(name) = tag.get("name").and_then(Value::as_str) {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() {
+                            tags.push(trimmed.to_string());
+                        }
+                    } else if let Some(name) = tag.as_str() {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() && !trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+                            tags.push(trimmed.to_string());
+                        }
                     }
                 }
             }
@@ -847,7 +863,7 @@ fn map_gallery_list_items(parsed: &Value) -> Vec<Value> {
                 "subtitle": subtitle,
                 "cover": cover,
                 "cover_asset_id": get_cached_cover_asset_id(&id),
-                "tags": tag_ids,
+                "tags": tags,
                 "page_count": num_pages,
                 "downloadable": true,
                 "readable": true,
@@ -1247,5 +1263,43 @@ fn plugin_info_json() -> Value {
 fn ensure_info_bytes(state: &mut PluginState) {
     if state.info.is_empty() {
         state.info = serde_json::to_vec(&plugin_info_json()).unwrap_or_else(|_| b"{}".to_vec());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gallery_list_uses_readable_tags_not_numeric_ids() {
+        let parsed: Value =
+            serde_json::from_str(include_str!("../fixtures/gallery_list_v2.json")).unwrap();
+        let items = map_gallery_list_items(&parsed);
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item["remote_id"], "12345");
+        assert_eq!(item["title"], "Sample Gallery");
+        assert_eq!(item["subtitle"], "サンプル");
+        assert_eq!(item["cover"], "https://t.nhentai.net/galleries/12345/cover.jpg");
+        assert_eq!(item["tags"], json!(["english", "action", "sole female"]));
+        assert_eq!(item["page_count"], 3);
+    }
+
+    #[test]
+    fn gallery_list_ignores_tag_ids_without_readable_names() {
+        let parsed = json!({
+            "result": [{
+                "id": 7,
+                "english_title": "Legacy",
+                "japanese_title": "",
+                "thumbnail": "https://t.nhentai.net/galleries/7/th.jpg",
+                "num_pages": 2,
+                "tag_ids": [1, 2]
+            }]
+        });
+        let items = map_gallery_list_items(&parsed);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["tags"], json!([]));
+        assert_eq!(items[0]["subtitle"], "");
     }
 }

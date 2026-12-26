@@ -25,6 +25,7 @@ const AUTH_DATA_KEY: &str = "__lanlu.phase.nhlogin.data";
 const MAX_HTTP_RETRIES: usize = 3;
 const MAX_PAGE_CDN_FAILOVERS: usize = 4;
 const DEFAULT_IMAGE_CDN: &str = "https://i.nhentai.net";
+const GALLERY_PAGE_CACHE_TTL_SECONDS: i64 = 6 * 60 * 60;
 
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "wasmedge_host")]
@@ -198,6 +199,26 @@ impl HostBridge {
 
     fn task_kv_set(key: &str, value: Value) -> Result<(), String> {
         Self::call("task_kv.set", json!({ "key": key, "value": value }))?;
+        Ok(())
+    }
+
+    fn plugin_kv_get(key: &str) -> Result<Option<Value>, String> {
+        let response = Self::call("plugin_kv.get", json!({ "key": key }))?;
+        let found = response
+            .get("found")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !found {
+            return Ok(None);
+        }
+        Ok(response.get("value").cloned())
+    }
+
+    fn plugin_kv_set(key: &str, value: Value, ttl_seconds: i64) -> Result<(), String> {
+        Self::call(
+            "plugin_kv.set",
+            json!({ "key": key, "value": value, "ttl_seconds": ttl_seconds }),
+        )?;
         Ok(())
     }
 }
@@ -514,25 +535,19 @@ fn resolve_page_asset(input: &PluginInput) -> Vec<u8> {
         Err(_) => return build_binary_response(&output_err(&format!("invalid gallery_id: {gallery_id_str}")), &[]),
     };
 
-    let auth = match load_nh_auth() {
-        Ok(v) => v,
-        Err(e) => return build_binary_response(&output_err(&e), &[]),
-    };
-    let login_cookies = build_nh_login_cookies(&auth);
-    let auth_headers = build_nh_api_auth_headers(&auth);
-
-    // 缓存 gallery API 响应
-    let cache_key = format!("nhdl_gallery_{gallery_id}");
-    let page_path: String = match HostBridge::task_kv_get(&cache_key) {
-        Ok(Some(cached)) => {
-            cached.get("page_path").and_then(Value::as_str).unwrap_or("").to_string()
+    let page_index = page_num - 1;
+    let page_path = if let Some(cached_paths) = load_cached_gallery_page_paths(gallery_id) {
+        match cached_paths.get(page_index) {
+            Some(value) => value.clone(),
+            None => return build_binary_response(&output_err(&format!("page out of range: {path}")), &[]),
         }
-        _ => String::new(),
-    };
-    let media_id: String;
-    let page_path = if !page_path.is_empty() {
-        page_path
     } else {
+        let auth = match load_nh_auth() {
+            Ok(v) => v,
+            Err(e) => return build_binary_response(&output_err(&e), &[]),
+        };
+        let login_cookies = build_nh_login_cookies(&auth);
+        let auth_headers = build_nh_api_auth_headers(&auth);
         let gallery_api_url = format!("https://nhentai.net/api/v2/galleries/{gallery_id}");
         let resp = match http_get_with_retry(
             &gallery_api_url,
@@ -552,24 +567,15 @@ fn resolve_page_asset(input: &PluginInput) -> Vec<u8> {
             Ok(v) => v,
             Err(e) => return build_binary_response(&output_err(&format!("JSON parse: {e}")), &[]),
         };
-
-        media_id = gallery.get("media_id").and_then(Value::as_str).unwrap_or("").to_string();
-        if media_id.is_empty() {
-            return build_binary_response(&output_err("missing media_id"), &[]);
+        let page_paths = extract_gallery_page_paths(&gallery);
+        if page_paths.is_empty() {
+            return build_binary_response(&output_err("missing gallery pages"), &[]);
         }
-
-        let ext = gallery.get("images")
-            .and_then(|imgs| imgs.get("pages"))
-            .and_then(|pages| pages.get(page_num.saturating_sub(1)))
-            .and_then(|page| page.get("t").and_then(Value::as_str))
-            .map(|t| match t {
-                "j" => "jpg", "p" => "png", "g" => "gif", "w" => "webp", _ => "jpg",
-            })
-            .unwrap_or("jpg");
-
-        let path_val = format!("galleries/{media_id}/{page_num}.{ext}");
-        let _ = HostBridge::task_kv_set(&cache_key, json!({"page_path": path_val}));
-        path_val
+        store_cached_gallery_page_paths(gallery_id, &page_paths);
+        match page_paths.get(page_index) {
+            Some(value) => value.clone(),
+            None => return build_binary_response(&output_err(&format!("page out of range: {path}")), &[]),
+        }
     };
 
     let image_url = format!("https://i.nhentai.net/{}", page_path.trim_start_matches('/'));
@@ -654,6 +660,80 @@ fn extract_gallery_id(url: &str) -> Option<i64> {
     caps.get(1)?.as_str().parse::<i64>().ok()
 }
 
+fn extract_gallery_page_paths(gallery: &Value) -> Vec<String> {
+    let mut page_paths = gallery
+        .get("pages")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|page| page.get("path").and_then(Value::as_str))
+                .map(|path| path.trim().trim_start_matches('/').to_string())
+                .filter(|path| !path.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    if page_paths.is_empty() {
+        if let Some(media_id) = gallery
+            .get("media_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if let Some(items) = gallery
+                .get("images")
+                .and_then(|x| x.get("pages"))
+                .and_then(Value::as_array)
+            {
+                for (index, page) in items.iter().enumerate() {
+                    let ext = match page.get("t").and_then(Value::as_str).unwrap_or("j") {
+                        "j" => "jpg",
+                        "p" => "png",
+                        "g" => "gif",
+                        "w" => "webp",
+                        _ => "jpg",
+                    };
+                    page_paths.push(format!("galleries/{media_id}/{}.{}", index + 1, ext));
+                }
+            }
+        }
+    }
+
+    page_paths
+}
+
+fn gallery_page_cache_key(gallery_id: i64) -> String {
+    format!("nhdl_page_paths_{gallery_id}")
+}
+
+fn load_cached_gallery_page_paths(gallery_id: i64) -> Option<Vec<String>> {
+    let key = gallery_page_cache_key(gallery_id);
+    let Ok(Some(value)) = HostBridge::plugin_kv_get(&key) else {
+        return None;
+    };
+    let items = value.as_array()?;
+    let paths = items
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|path| path.trim().trim_start_matches('/').to_string())
+        .filter(|path| !path.is_empty())
+        .collect::<Vec<_>>();
+    if paths.is_empty() {
+        None
+    } else {
+        Some(paths)
+    }
+}
+
+fn store_cached_gallery_page_paths(gallery_id: i64, page_paths: &[String]) {
+    if page_paths.is_empty() {
+        return;
+    }
+    let key = gallery_page_cache_key(gallery_id);
+    let _ = HostBridge::plugin_kv_set(&key, json!(page_paths), GALLERY_PAGE_CACHE_TTL_SECONDS);
+}
+
 fn parse_gallery(json_text: &str, gallery_id: i64) -> Option<GalleryData> {
     let gallery: Value = serde_json::from_str(json_text).ok()?;
     let title = gallery.get("title").cloned().unwrap_or(Value::Null);
@@ -669,38 +749,7 @@ fn parse_gallery(json_text: &str, gallery_id: i64) -> Option<GalleryData> {
         .unwrap_or("Untitled")
         .to_string();
 
-    let mut page_paths = gallery
-        .get("pages")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|page| page.get("path").and_then(Value::as_str))
-                .map(|path| path.trim().trim_start_matches('/').to_string())
-                .filter(|path| !path.is_empty())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    if page_paths.is_empty() {
-        let media_id = gallery.get("media_id")?.as_str()?.to_string();
-        if let Some(items) = gallery
-            .get("images")
-            .and_then(|x| x.get("pages"))
-            .and_then(Value::as_array)
-        {
-            for (index, page) in items.iter().enumerate() {
-                let ext = match page.get("t").and_then(Value::as_str).unwrap_or("j") {
-                    "j" => "jpg",
-                    "p" => "png",
-                    "g" => "gif",
-                    "w" => "webp",
-                    _ => "jpg",
-                };
-                page_paths.push(format!("galleries/{media_id}/{}.{}", index + 1, ext));
-            }
-        }
-    }
+    let page_paths = extract_gallery_page_paths(&gallery);
 
     if page_paths.is_empty() {
         return None;
@@ -1496,4 +1545,46 @@ unsafe fn read_guest_bytes<'a>(ptr: i32, len: i32) -> &'a [u8] {
         return &[];
     }
     slice::from_raw_parts(ptr as *const u8, len as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_gallery_page_paths_prefers_v2_pages() {
+        let gallery = json!({
+            "media_id": "4413340",
+            "pages": [
+                { "path": "/galleries/4413340/1.webp" },
+                { "path": "galleries/4413340/2.jpg" }
+            ],
+            "images": { "pages": [{ "t": "j" }, { "t": "j" }] }
+        });
+        assert_eq!(
+            extract_gallery_page_paths(&gallery),
+            vec!["galleries/4413340/1.webp", "galleries/4413340/2.jpg"]
+        );
+    }
+
+    #[test]
+    fn extract_gallery_page_paths_falls_back_to_legacy_images() {
+        let gallery = json!({
+            "media_id": "12345",
+            "images": { "pages": [{ "t": "j" }, { "t": "w" }, { "t": "p" }] }
+        });
+        assert_eq!(
+            extract_gallery_page_paths(&gallery),
+            vec![
+                "galleries/12345/1.jpg",
+                "galleries/12345/2.webp",
+                "galleries/12345/3.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn gallery_page_cache_key_is_scoped_per_gallery() {
+        assert_eq!(gallery_page_cache_key(706919), "nhdl_page_paths_706919");
+    }
 }

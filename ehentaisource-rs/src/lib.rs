@@ -1034,23 +1034,14 @@ mod tests {
 
     #[test]
     fn test_parse_real_eh_html() {
-        let html = std::fs::read_to_string("/tmp/eh_sample.html").expect("need /tmp/eh_sample.html");
-        let items = parse_eh_list_html(&html, "https://e-hentai.org");
-        assert!(!items.is_empty(), "should parse at least one gallery");
-        println!("Parsed {} galleries", items.len());
-
-        for item in &items {
-            println!("title={} cover={} pages={}", item.title, item.cover, item.pages);
-        }
-
-        // Check that all items have non-empty covers
-        for item in &items {
-            assert!(!item.cover.is_empty(), "cover should not be empty for '{}'", item.title);
-        }
-
-        // Check that first item looks reasonable
+        let html = include_str!("../fixtures/eh_list.html");
+        let items = parse_eh_list_html(html, "https://e-hentai.org");
+        assert_eq!(items.len(), 1);
         let first = &items[0];
-        assert!(first.cover.starts_with("http"), "cover should be a URL: {}", first.cover);
-        assert!(first.pages > 0, "pages should be > 0");
+        assert_eq!(first.gid, "12345");
+        assert_eq!(first.token, "abc123def");
+        assert_eq!(first.title, "Sample Gallery Title");
+        assert_eq!(first.cover, "https://ehgt.org/t/12345/cover.jpg");
+        assert_eq!(first.pages, 24);
     }
 }

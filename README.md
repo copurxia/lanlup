@@ -30,6 +30,24 @@ The CI uploads artifact name:
 
 - `<plugin>-wasip1`
 
+## Quality gates
+
+All gates are blocking; see [contracts/README.md](contracts/README.md) for the ABI contract, quality tiers and local commands.
+
+- Per-plugin workflow (`_build-wasip1.yml`): `cargo test --locked` (host unit tests) → wasm build → `xtask check-wasm` static ABI/size check → `scripts/plugin-contract.js` runtime contract check (metadata/kind, allocator, malformed-input error path, empty-object smoke) → package/publish only after all pass.
+- Tooling workflow (`tooling.yml`): builds/tests `xtask`, runs `doctor`, `list --check`, script syntax check, a `cargo test --locked` matrix for every plugin when shared files change, and a helloworld end-to-end build + contract smoke check.
+- `plugins.toml` carries a repository-wide wasm size cap (`default_max_size_bytes = 4194304`), overridable per plugin via `max_size_bytes`.
+
+Local verification:
+
+```bash
+cargo run --manifest-path xtask/Cargo.toml -- list --check
+cargo run --manifest-path xtask/Cargo.toml -- test --all
+cargo run --manifest-path xtask/Cargo.toml -- check-wasm --all
+cargo run --manifest-path xtask/Cargo.toml -- contract --all
+cargo run --manifest-path xtask/Cargo.toml -- report --all
+```
+
 ### Per-plugin badges
 
 | Plugin | CI |
