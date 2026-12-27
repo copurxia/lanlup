@@ -12,13 +12,19 @@ use webpki_roots::TLS_SERVER_ROOTS;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
-use wasmedge_wasi_socket::TcpStream as WasiTcpStream;
+use wasmedge_wasi_socket::{
+    nslookup as wasi_nslookup, nslookup_with_dns_server as wasi_nslookup_with_dns_server,
+    socket::{AddressFamily as WasiAddressFamily, AiFlags as WasiAiFlags, WasiAddrinfo},
+    TcpStream as WasiTcpStream,
+};
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 compile_error!("ehlogin-rs requires wasm32-wasip1 (target_os = \"wasi\") for socket support.");
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36";
 const EXHENTAI_URL: &str = "https://exhentai.org";
+const EHENTAI_UCONFIG_URL: &str = "https://e-hentai.org/uconfig.php";
 const INVALID_LOGIN_MARKER: &str = "You need to be logged in to view this page.";
+const INVALID_LOGIN_MARKER_ALT: &str = "This page requires you to log on.";
 const MAX_REDIRECTS: usize = 5;
 const DEFAULT_TIMEOUT_MS: i32 = 20_000;
 const AUTH_DATA_KEY: &str = "__lanlu.phase.ehlogin.data";
@@ -272,7 +278,7 @@ fn plugin_info_json() -> Value {
         "type": "login",
         "namespace": "ehlogin",
         "author": "Difegue",
-        "version": "2.4",
+        "version": "2.5",
         "description": "Handles login to E-H (with 6h validation cache). If you have an account that can access fjorded content or exhentai, adding the credentials here will make more archives available for parsing.",
         "icon": "https://e-hentai.org/favicon.ico",
         "permissions": [
@@ -551,41 +557,248 @@ fn build_cookies(
     cookies
 }
 
+fn has_image_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+fn is_login_redirect_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("forums.e-hentai.org")
+        || lower.contains("bounce_login.php")
+        || lower.contains("act=login")
+}
+
+fn set_cookie_clears_or_invalidates(header_val: &str, cookie_name: &str) -> bool {
+    let mut parts = header_val.split(';');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some((raw_name, raw_val)) = first.split_once('=') else {
+        return false;
+    };
+    if !raw_name.trim().eq_ignore_ascii_case(cookie_name) {
+        return false;
+    }
+    let val_lower = raw_val.trim().trim_matches('"').to_ascii_lowercase();
+    if matches!(
+        val_lower.as_str(),
+        "" | "deleted" | "mystery" | "expired" | "0"
+    ) {
+        return true;
+    }
+    parts.any(|attr| {
+        let a = attr.trim().to_ascii_lowercase();
+        a == "max-age=0" || (a.starts_with("expires=") && a.contains("1970"))
+    })
+}
+
+fn is_ip_banned_body(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("ip address has been temporarily banned")
+        || lower.contains("ip address has been permanently banned")
+        || lower.contains("your ip address has been")
+        || lower.contains("this ip address has been")
+        || lower.contains("banned due to an excessive")
+}
+
+fn extract_ip_ban_remaining(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let needle = "the ban expires in ";
+    let idx = lower.find(needle)?;
+    let tail = &text[idx + needle.len()..];
+    let remain = tail
+        .split(['\r', '\n', '.', '<'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if remain.is_empty() {
+        None
+    } else {
+        Some(remain.to_string())
+    }
+}
+
+fn format_ip_banned_message(text: &str) -> String {
+    if let Some(remain) = extract_ip_ban_remaining(text) {
+        format!(
+            "当前 IP 因请求过于频繁被 E-Hentai 临时封禁（剩余 {remain}，请更换代理节点或等待解封） / Temporarily banned from EH due to excessive request rate (expires in {remain})."
+        )
+    } else {
+        "当前 IP 因请求过于频繁被 E-Hentai 临时封禁（请更换代理节点或等待解封） / Temporarily banned from EH for excessive pageloads."
+            .to_string()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExValidationOutcome {
+    Valid,
+    Invalid(String),
+    IpBanned(String),
+    FallbackToEhentai,
+}
+
+fn evaluate_exhentai_validation_response(
+    response: &HttpTextResponse,
+    has_igneous: bool,
+) -> ExValidationOutcome {
+    if is_ip_banned_body(&response.body_text) {
+        return ExValidationOutcome::IpBanned(format_ip_banned_message(&response.body_text));
+    }
+
+    let mut igneous_rejected = false;
+    for (k, v) in &response.headers {
+        if !k.eq_ignore_ascii_case("Set-Cookie") {
+            continue;
+        }
+        if set_cookie_clears_or_invalidates(v, "ipb_member_id")
+            || set_cookie_clears_or_invalidates(v, "ipb_pass_hash")
+        {
+            return ExValidationOutcome::Invalid(
+                "E-Hentai/ExHentai 登录 Cookie 已失效，请更新 Cookie / E-Hentai login cookies expired, please update your cookies."
+                    .to_string(),
+            );
+        }
+        if set_cookie_clears_or_invalidates(v, "igneous") {
+            igneous_rejected = true;
+        }
+    }
+
+    if is_login_redirect_url(&response.final_url)
+        || response.body_text.contains(INVALID_LOGIN_MARKER)
+        || response.body_text.contains(INVALID_LOGIN_MARKER_ALT)
+    {
+        return ExValidationOutcome::Invalid(
+            "E-Hentai/ExHentai 登录 Cookie 已失效，请更新 Cookie / Invalid or expired E-Hentai login cookies, please update your cookies."
+                .to_string(),
+        );
+    }
+
+    let content_type_is_image = header_value(&response.headers, "Content-Type")
+        .map(|ct| ct.trim().to_ascii_lowercase().starts_with("image/"))
+        .unwrap_or(false);
+    let is_sad_panda = content_type_is_image
+        || response.is_image_magic
+        || ((200..300).contains(&response.status) && response.body_text.trim().is_empty())
+        || response.status == 401
+        || response.status == 403;
+
+    if igneous_rejected || is_sad_panda {
+        if has_igneous {
+            return ExValidationOutcome::Invalid(
+                "ExHentai Cookie (igneous / 登录态) 已失效（触发 Sad Panda / 空白页），请更新 Cookie / ExHentai cookies expired (Sad Panda / blank page), please update your cookies."
+                    .to_string(),
+            );
+        }
+        return ExValidationOutcome::FallbackToEhentai;
+    }
+
+    if !(200..300).contains(&response.status) {
+        return ExValidationOutcome::Invalid(format!(
+            "访问 ExHentai 失败 (HTTP {}) / HTTP {}: Failed to access ExHentai",
+            response.status, response.status
+        ));
+    }
+
+    ExValidationOutcome::Valid
+}
+
+fn evaluate_ehentai_uconfig_response(response: &HttpTextResponse) -> Result<(), ValidationFailure> {
+    if is_ip_banned_body(&response.body_text) {
+        return Err(ValidationFailure::Warning(format_ip_banned_message(
+            &response.body_text,
+        )));
+    }
+    for (k, v) in &response.headers {
+        if !k.eq_ignore_ascii_case("Set-Cookie") {
+            continue;
+        }
+        if set_cookie_clears_or_invalidates(v, "ipb_member_id")
+            || set_cookie_clears_or_invalidates(v, "ipb_pass_hash")
+        {
+            return Err(ValidationFailure::Invalid(
+                "E-Hentai 登录 Cookie 已失效，请更新 Cookie / E-Hentai login cookies expired, please update your cookies."
+                    .to_string(),
+            ));
+        }
+    }
+    if is_login_redirect_url(&response.final_url)
+        || response.body_text.contains(INVALID_LOGIN_MARKER)
+        || response.body_text.contains(INVALID_LOGIN_MARKER_ALT)
+        || response.status == 401
+        || response.status == 403
+    {
+        return Err(ValidationFailure::Invalid(
+            "E-Hentai 登录 Cookie 已失效，请更新 Cookie / E-Hentai login cookies expired, please update your cookies."
+                .to_string(),
+        ));
+    }
+    if !(200..300).contains(&response.status) {
+        return Err(ValidationFailure::Invalid(format!(
+            "访问 E-Hentai 校验页面失败 (HTTP {}) / HTTP {}: Failed to validate E-Hentai cookies",
+            response.status, response.status
+        )));
+    }
+    Ok(())
+}
+
 fn validate_cookies(cookies: &[LoginCookie]) -> Result<(), ValidationFailure> {
-    let cookie_header = cookies
+    let has_igneous = cookies
+        .iter()
+        .any(|c| c.domain == "exhentai.org" && c.name == "igneous" && !c.value.trim().is_empty());
+
+    let ex_cookie_header = cookies
         .iter()
         .filter(|cookie| cookie.domain == "exhentai.org")
         .map(|cookie| format!("{}={}", cookie.name, cookie.value))
         .collect::<Vec<_>>()
         .join("; ");
 
-    let mut headers = Vec::new();
-    headers.push(("User-Agent".to_string(), USER_AGENT.to_string()));
-    if !cookie_header.is_empty() {
-        headers.push(("Cookie".to_string(), cookie_header));
+    let mut ex_headers = Vec::new();
+    ex_headers.push(("User-Agent".to_string(), USER_AGENT.to_string()));
+    if !ex_cookie_header.is_empty() {
+        ex_headers.push(("Cookie".to_string(), ex_cookie_header));
     }
 
-    let response = http_get_text(EXHENTAI_URL, &headers).map_err(|err| {
+    let response = http_get_text(EXHENTAI_URL, &ex_headers).map_err(|err| {
         ValidationFailure::Warning(format!(
             "Could not validate cookies: {err}. Assuming they are correct."
         ))
     })?;
 
-    if !(200..300).contains(&response.status) {
-        return Err(ValidationFailure::Invalid(format!(
-            "访问 ExHentai 失败 (HTTP {}) / HTTP {}: Failed to access ExHentai",
-            response.status, response.status
-        )));
+    match evaluate_exhentai_validation_response(&response, has_igneous) {
+        ExValidationOutcome::Valid => Ok(()),
+        ExValidationOutcome::Invalid(err) => Err(ValidationFailure::Invalid(err)),
+        ExValidationOutcome::IpBanned(warn) => Err(ValidationFailure::Warning(warn)),
+        ExValidationOutcome::FallbackToEhentai => {
+            let eh_cookie_header = cookies
+                .iter()
+                .filter(|cookie| cookie.domain == "e-hentai.org")
+                .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let mut eh_headers = Vec::new();
+            eh_headers.push(("User-Agent".to_string(), USER_AGENT.to_string()));
+            if !eh_cookie_header.is_empty() {
+                eh_headers.push(("Cookie".to_string(), eh_cookie_header));
+            }
+            let eh_resp = http_get_text(EHENTAI_UCONFIG_URL, &eh_headers).map_err(|err| {
+                ValidationFailure::Warning(format!(
+                    "Could not validate E-Hentai cookies: {err}. Assuming they are correct."
+                ))
+            })?;
+            match evaluate_ehentai_uconfig_response(&eh_resp) {
+                Ok(()) => Err(ValidationFailure::Warning(
+                    "表站 E-Hentai Cookie 有效，但未配置有效里站 igneous（若启用里站请更新 Cookie） / E-Hentai cookies valid, but ExHentai access unavailable (missing valid igneous)."
+                        .to_string(),
+                )),
+                Err(failure) => Err(failure),
+            }
+        }
     }
-
-    if response.body_text.contains(INVALID_LOGIN_MARKER) {
-        return Err(ValidationFailure::Invalid(
-            "E-Hentai/ExHentai 登录凭据无效，请检查 Cookie / Invalid E*Hentai login credentials."
-                .to_string(),
-        ));
-    }
-
-    Ok(())
 }
 
 fn read_string_param(params: &Value, name: &str) -> String {
@@ -634,13 +847,110 @@ struct HostTcpStream {
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+fn wasi_nslookup_numeric_serv(host: &str, port_str: &str) -> io::Result<Vec<std::net::SocketAddr>> {
+    let mut hints = WasiAddrinfo::default();
+    hints.ai_flags = WasiAiFlags::AiNumericServ;
+    let mut sockaddrs = Vec::new();
+    let mut sockbuffs = Vec::new();
+    let mut ai_canonnames = Vec::new();
+    let addrinfos = WasiAddrinfo::get_addrinfo(
+        host,
+        port_str,
+        &hints,
+        10,
+        &mut sockaddrs,
+        &mut sockbuffs,
+        &mut ai_canonnames,
+    )?;
+    let mut r_addrs = Vec::new();
+    for i in 0..addrinfos.len() {
+        if addrinfos[i].ai_addrlen == 0 {
+            continue;
+        }
+        if matches!(sockaddrs[i].family, WasiAddressFamily::Inet4) {
+            let sockbuff = &sockbuffs[i];
+            let parsed_port = u16::from_be_bytes([sockbuff[0], sockbuff[1]]);
+            let ip = std::net::Ipv4Addr::new(sockbuff[2], sockbuff[3], sockbuff[4], sockbuff[5]);
+            r_addrs.push(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                ip,
+                parsed_port,
+            )));
+        }
+    }
+    Ok(r_addrs)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 impl HostTcpStream {
     fn connect(host: &str, port: u16, timeout_ms: i32) -> Result<Self, String> {
-        let mut stream = WasiTcpStream::connect((host, port)).map_err(|e| e.to_string())?;
-        let timeout = std::time::Duration::from_millis(timeout_ms.max(1) as u64);
-        let _ = stream.as_mut().set_recv_timeout(Some(timeout));
-        let _ = stream.as_mut().set_send_timeout(Some(timeout));
-        Ok(Self { stream })
+        let apply_timeouts = |mut stream: WasiTcpStream| -> Self {
+            let timeout = std::time::Duration::from_millis(timeout_ms.max(1) as u64);
+            let _ = stream.as_mut().set_recv_timeout(Some(timeout));
+            let _ = stream.as_mut().set_send_timeout(Some(timeout));
+            Self { stream }
+        };
+
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let addr = std::net::SocketAddr::new(ip, port);
+            let stream =
+                WasiTcpStream::connect(addr).map_err(|e| format!("connect({addr}): {e}"))?;
+            return Ok(apply_timeouts(stream));
+        }
+
+        let port_str = port.to_string();
+        let mut last_err = String::new();
+        for svc in ["", port_str.as_str(), "0", "http"] {
+            match wasi_nslookup(host, svc) {
+                Ok(addrs) if !addrs.is_empty() => {
+                    for mut addr in addrs {
+                        addr.set_port(port);
+                        match WasiTcpStream::connect(addr) {
+                            Ok(stream) => return Ok(apply_timeouts(stream)),
+                            Err(e) => last_err = format!("connect({addr}): {e}"),
+                        }
+                    }
+                }
+                Ok(_) => {
+                    if last_err.is_empty() {
+                        last_err = format!("nslookup({host}, {svc:?}): empty");
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("nslookup({host}, {svc:?}): {e}");
+                }
+            }
+        }
+
+        match wasi_nslookup_numeric_serv(host, &port_str) {
+            Ok(addrs) if !addrs.is_empty() => {
+                for mut addr in addrs {
+                    addr.set_port(port);
+                    match WasiTcpStream::connect(addr) {
+                        Ok(stream) => return Ok(apply_timeouts(stream)),
+                        Err(e) => last_err = format!("connect({addr}): {e}"),
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                last_err = format!("getaddrinfo_numserv({host}, {port_str}): {e}");
+            }
+        }
+
+        if let Ok(addrs) = wasi_nslookup_with_dns_server("127.0.0.11:53", host, "") {
+            for mut addr in addrs {
+                addr.set_port(port);
+                if let Ok(stream) = WasiTcpStream::connect(addr) {
+                    return Ok(apply_timeouts(stream));
+                }
+            }
+        }
+
+        Err(if last_err.is_empty() {
+            format!("无法解析并连接 {host}:{port}")
+        } else {
+            last_err
+        })
     }
 }
 
@@ -728,6 +1038,9 @@ impl Write for HttpStream {
 struct HttpTextResponse {
     status: u16,
     body_text: String,
+    headers: Vec<(String, String)>,
+    final_url: String,
+    is_image_magic: bool,
 }
 
 struct ParsedUrl {
@@ -739,6 +1052,7 @@ struct ParsedUrl {
 
 fn http_get_text(url: &str, headers: &[(String, String)]) -> Result<HttpTextResponse, String> {
     let mut current = url.to_string();
+    let mut hop_set_cookies: Vec<(String, String)> = Vec::new();
     for _ in 0..=MAX_REDIRECTS {
         let parsed = parse_url(&current)?;
         if !parsed.scheme.eq_ignore_ascii_case("https") {
@@ -765,20 +1079,37 @@ fn http_get_text(url: &str, headers: &[(String, String)]) -> Result<HttpTextResp
             .and_then(|_| stream.flush())
             .map_err(|e| e.to_string())?;
 
-        let (status, response_headers, body) = read_http_response(&mut stream)?;
+        let (status, mut response_headers, body) = read_http_response(&mut stream)?;
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            for (k, v) in &response_headers {
+                if k.eq_ignore_ascii_case("Set-Cookie") {
+                    hop_set_cookies.push((k.clone(), v.clone()));
+                }
+            }
             let Some(location) = header_value(&response_headers, "Location") else {
+                response_headers.extend(hop_set_cookies);
+                let is_image_magic = has_image_magic(&body);
                 return Ok(HttpTextResponse {
                     status,
                     body_text: String::from_utf8_lossy(&body).to_string(),
+                    headers: response_headers,
+                    final_url: current,
+                    is_image_magic,
                 });
             };
             current = resolve_redirect_url(&parsed, location)?;
             continue;
         }
+        if !hop_set_cookies.is_empty() {
+            response_headers.extend(hop_set_cookies);
+        }
+        let is_image_magic = has_image_magic(&body);
         return Ok(HttpTextResponse {
             status,
             body_text: String::from_utf8_lossy(&body).to_string(),
+            headers: response_headers,
+            final_url: current,
+            is_image_magic,
         });
     }
     Err(format!("too many redirects while requesting {url}"))
@@ -1298,5 +1629,85 @@ mod tests {
     fn validation_marker_is_detected() {
         let html = format!("<html>{INVALID_LOGIN_MARKER}</html>");
         assert!(html.contains(INVALID_LOGIN_MARKER));
+    }
+
+    #[test]
+    fn sad_panda_and_expired_cookies_are_detected() {
+        let blank_ex = HttpTextResponse {
+            status: 200,
+            body_text: String::new(),
+            headers: vec![("Content-Type".to_string(), "text/html".to_string())],
+            final_url: "https://exhentai.org/".to_string(),
+            is_image_magic: false,
+        };
+        assert!(matches!(
+            evaluate_exhentai_validation_response(&blank_ex, true),
+            ExValidationOutcome::Invalid(msg) if msg.contains("更新 Cookie")
+        ));
+        assert_eq!(
+            evaluate_exhentai_validation_response(&blank_ex, false),
+            ExValidationOutcome::FallbackToEhentai
+        );
+
+        let sad_gif = HttpTextResponse {
+            status: 200,
+            body_text: "GIF89a".to_string(),
+            headers: vec![("Content-Type".to_string(), "image/gif".to_string())],
+            final_url: "https://exhentai.org/".to_string(),
+            is_image_magic: true,
+        };
+        assert!(matches!(
+            evaluate_exhentai_validation_response(&sad_gif, true),
+            ExValidationOutcome::Invalid(msg) if msg.contains("Sad Panda")
+        ));
+
+        let mystery = HttpTextResponse {
+            status: 200,
+            body_text: "<html></html>".to_string(),
+            headers: vec![(
+                "Set-Cookie".to_string(),
+                "igneous=mystery; path=/".to_string(),
+            )],
+            final_url: "https://exhentai.org/".to_string(),
+            is_image_magic: false,
+        };
+        assert!(matches!(
+            evaluate_exhentai_validation_response(&mystery, true),
+            ExValidationOutcome::Invalid(msg) if msg.contains("更新 Cookie")
+        ));
+
+        let uconfig_fail = HttpTextResponse {
+            status: 200,
+            body_text: "This page requires you to log on.".to_string(),
+            headers: vec![],
+            final_url: "https://e-hentai.org/uconfig.php".to_string(),
+            is_image_magic: false,
+        };
+        assert!(evaluate_ehentai_uconfig_response(&uconfig_fail).is_err());
+
+        let uconfig_ok = HttpTextResponse {
+            status: 200,
+            body_text: "<html><title>Settings - E-Hentai.org</title></html>".to_string(),
+            headers: vec![],
+            final_url: "https://e-hentai.org/uconfig.php".to_string(),
+            is_image_magic: false,
+        };
+        assert!(evaluate_ehentai_uconfig_response(&uconfig_ok).is_ok());
+
+        let ip_ban_resp = HttpTextResponse {
+            status: 200,
+            body_text: "This IP address has been temporarily banned due to an excessive request rate. The ban expires in 17 hours and 39 minutes".to_string(),
+            headers: vec![("Content-Type".to_string(), "text/html; charset=UTF-8".to_string())],
+            final_url: "https://exhentai.org/".to_string(),
+            is_image_magic: false,
+        };
+        assert!(matches!(
+            evaluate_exhentai_validation_response(&ip_ban_resp, true),
+            ExValidationOutcome::IpBanned(msg) if msg.contains("17 hours and 39 minutes") && msg.contains("临时封禁")
+        ));
+        assert!(matches!(
+            evaluate_ehentai_uconfig_response(&ip_ban_resp),
+            Err(ValidationFailure::Warning(msg)) if msg.contains("17 hours and 39 minutes")
+        ));
     }
 }
