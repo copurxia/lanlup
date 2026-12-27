@@ -6,8 +6,10 @@
 #   package —— Cargo.toml 的 [package].name（当前与 dir 相同）
 #   kind    —— 插件类型，对应 lanlu_plugin_info 的 type/plugin_type
 #              （metadata / download / login / source / script）
-#   max_size_bytes —— 可选，check-wasm 的体积上限；缺省只报告不阻断
+#   max_size_bytes —— 可选，check-wasm 的体积上限；缺省回落到顶层 default_max_size_bytes
+# default_max_size_bytes —— 仓库级 wasm 体积上限（4 MiB），超出时 check-wasm 失败
 schema = 1
+default_max_size_bytes = 4194304
 
 [[plugin]]
 name = "artstation-rs"

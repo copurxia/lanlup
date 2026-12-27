@@ -1,0 +1,19 @@
+{
+  "result": [
+    {
+      "id": 12345,
+      "english_title": "Sample Gallery",
+      "japanese_title": "サンプル",
+      "thumbnail": "/galleries/12345/cover.jpg",
+      "num_pages": 3,
+      "tag_ids": [1, 2, 3],
+      "tags": [
+        { "id": 1, "name": " english " },
+        { "id": 2, "name": "" },
+        "action",
+        "123",
+        { "id": 3, "name": "sole female" }
+      ]
+    }
+  ]
+}

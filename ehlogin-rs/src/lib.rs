@@ -1237,7 +1237,9 @@ mod tests {
                 "No credentials provided. E-Hentai plugins will run without authenticated cookies."
             )
         );
-        assert_eq!(data.get("ipb_member_id").and_then(Value::as_str), Some(""));
+        for key in ["ipb_member_id", "ipb_pass_hash", "star", "igneous"] {
+            assert_eq!(data.get(key).and_then(Value::as_str), Some(""), "{key}");
+        }
     }
 
     #[test]

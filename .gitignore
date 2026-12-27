@@ -10,3 +10,6 @@
 Thumbs.db
 .idea/
 .vscode/
+
+# Local agent/tool workspaces
+.codeartsdoer/

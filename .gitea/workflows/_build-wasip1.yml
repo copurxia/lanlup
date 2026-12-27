@@ -33,6 +33,10 @@ jobs:
         with:
           targets: wasm32-wasip1
 
+      - name: 🧪 Unit tests (host)
+        shell: bash
+        run: cargo test --locked
+
       - name: Install wasi-sdk (wasm32-wasip1 C toolchain for ring)
         shell: bash
         run: |
@@ -93,6 +97,19 @@ jobs:
           echo "wasm_size=${wasm_size}" >> "${GITHUB_OUTPUT}"
           echo "wasm_name=${wasm_name}" >> "${GITHUB_OUTPUT}"
           echo "✅ Found: ${wasm_name} ($(numfmt --to=iec-i "${wasm_size}"))"
+
+      - name: 🔒 ABI & contract verification
+        shell: bash
+        working-directory: .
+        run: |
+          set -euo pipefail
+          plugin="${{ inputs.plugin }}"
+          wasm_file="${{ steps.locate.outputs.wasm_file }}"
+          command -v node >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq nodejs; }
+          mkdir -p "dist/${plugin}"
+          cp "${plugin}/${wasm_file}" "dist/${plugin}/${plugin}.wasm"
+          cargo run --manifest-path xtask/Cargo.toml -- check-wasm --plugin "${plugin}" --dist dist
+          node scripts/plugin-contract.js --plugins-toml plugins.toml --dist dist --plugin "${plugin}"
 
       - name: 📦 Package compressed artifact
         id: package

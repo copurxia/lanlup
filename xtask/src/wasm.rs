@@ -24,6 +24,7 @@ pub fn run(
     plugins: &[&Plugin],
     dist: &Path,
     max_size_override: Option<u64>,
+    default_max_size: Option<u64>,
 ) -> Result<bool> {
     let dist = if dist.is_absolute() {
         dist.to_path_buf()
@@ -44,7 +45,7 @@ pub fn run(
             all_ok = false;
             continue;
         }
-        let max_size = max_size_override.or(plugin.max_size_bytes);
+        let max_size = max_size_override.or(plugin.max_size_bytes).or(default_max_size);
         match check_one(&path, max_size) {
             Ok(report) => {
                 let _ = ui::print_line(format_args!(
@@ -69,13 +70,13 @@ pub fn run(
     Ok(all_ok)
 }
 
-struct Report {
-    size: u64,
-    imports: Vec<(String, String)>,
-    has_initialize: bool,
+pub(crate) struct Report {
+    pub(crate) size: u64,
+    pub(crate) imports: Vec<(String, String)>,
+    pub(crate) has_initialize: bool,
 }
 
-fn check_one(path: &PathBuf, max_size: Option<u64>) -> Result<Report> {
+pub(crate) fn check_one(path: &PathBuf, max_size: Option<u64>) -> Result<Report> {
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let mut exports: Vec<String> = Vec::new();
     let mut imports: Vec<(String, String)> = Vec::new();

@@ -678,9 +678,7 @@ mod tests {
 
     #[test]
     fn parses_core_fields_and_invalid_release_date() {
-        let xml = include_str!(
-            "/config/project/lanlu/data/cache/plugins/comicinfo/cache/4cf6b4f9a1a7b3df6bb4ae059f90bf4f889580fa/ComicInfo.xml"
-        );
+        let xml = include_str!("../fixtures/ComicInfo.xml");
         let parsed = parse_xml(xml);
 
         assert!(read_first_tag(&parsed, "title").starts_with("(C79)"));

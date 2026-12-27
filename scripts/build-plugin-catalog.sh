@@ -106,6 +106,13 @@ for plugin in "${plugins[@]}"; do
       exit 1
     fi
 
+    # Runtime contract check: metadata/kind, allocator, malformed-input path, smoke.
+    if ! node "${repo_root}/scripts/plugin-contract.js" \
+        --plugins-toml "${plugins_toml}" --plugin "${plugin}" --wasm "${wasm}" >/dev/null; then
+      echo "plugin contract check failed for ${plugin}" >&2
+      exit 1
+    fi
+
     size="$(stat --printf='%s' "${wasm}")"
     sha="$(sha256sum "${wasm}" | cut -d' ' -f1)"
     artifact="${plugin//-/_}.wasm"

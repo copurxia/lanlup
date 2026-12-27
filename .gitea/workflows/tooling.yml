@@ -1,9 +1,9 @@
+# Forgejo 专用副本：内容与 .github/workflows/tooling.yml 保持一致。
 name: Tooling (xtask)
 
-# Gitea/Forgejo 副本：只要存在 .gitea/workflows，Forgejo 就完全忽略 .github/workflows。
-# 内容与 .github/workflows/tooling.yml 保持一致；P1 起由 gen-ci 统一生成。
-# Advisory workflow: validates the xtask skeleton and plugins.toml.
-# Not a required check yet; becomes blocking in P1/P2.
+# Blocking workflow: validates xtask, plugins.toml, contract scripts and the
+# host unit-test matrix for all plugins. Shared-file changes invalidate every
+# plugin, so this is the central gate alongside per-plugin build workflows.
 
 on:
   push:
@@ -43,8 +43,74 @@ jobs:
       - name: Build xtask
         run: cargo build --manifest-path xtask/Cargo.toml
 
+      - name: Test xtask
+        run: cargo test --manifest-path xtask/Cargo.toml
+
       - name: Doctor
         run: cargo run --manifest-path xtask/Cargo.toml -- doctor
 
       - name: Manifest check
         run: cargo run --manifest-path xtask/Cargo.toml -- list --check
+
+      - name: Script syntax check
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v node >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq nodejs; }
+          node --check scripts/plugin-contract.js
+          node --check scripts/plugin-info.js
+
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build plugin test matrix
+        id: matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          matrix="$(sed -nE 's/^name = "([^"]+)"/\1/p' plugins.toml | jq -R . | jq -cs '{include: map({plugin: .})}')"
+          echo "matrix=${matrix}" >> "${GITHUB_OUTPUT}"
+
+  plugin-tests:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Unit tests (${{ matrix.plugin }})
+        working-directory: ${{ matrix.plugin }}
+        run: cargo test --locked
+
+  contract-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+
+      - name: Build + verify helloworld end-to-end
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v node >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq nodejs; }
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path helloworld-rs/Cargo.toml
+          mkdir -p dist/helloworld-rs
+          cp helloworld-rs/target/wasm32-wasip1/release/helloworld_rs.wasm dist/helloworld-rs/helloworld-rs.wasm
+          cargo run --manifest-path xtask/Cargo.toml -- check-wasm --plugin helloworld-rs --dist dist
+          node scripts/plugin-contract.js --plugins-toml plugins.toml --dist dist --plugin helloworld-rs
